@@ -1,114 +1,154 @@
 
-from src.corpus import find_files
+import json
+import time
+from pathlib import Path
+from typing import Any
+
+from src.BM25 import BM25
 from src.models import Chunk
-from src.indexer import Indexer, load_chunks, save_chunks
-from src.chunking import read_files, PythonChunker, MarkdownChunker
-from tqdm import tqdm
+from src.indexer import load_chunks
 
 
-def check_file(original_text: str, max_chunk_size: int, chunks: list[Chunk])-> list[str]:
-    problems = []
+PROJECT_ROOT = Path(__file__).resolve().parent
 
-    # 1. Check empty text
-    if not original_text and chunks:
-        problems.append("Empty text should have no chunks")
+CHUNKS_PATH = PROJECT_ROOT / "data" / "processed" / "chunks.json"
 
-    # 2. Check each chunk
-    for i, chunk in enumerate(chunks):
+DATASET_PATHS = [
+    PROJECT_ROOT / "data" / "datasets" / "AnsweredQuestions" / "dataset_code_public.json",
+    PROJECT_ROOT / "data" / "datasets" / "UnansweredQuestions" / "dataset_code_public.json",
+]
 
-        # Check text against offsets
-        expected_text = original_text[chunk.first_character_index:chunk.last_character_index + 1]
 
-        if chunk.text != expected_text:
-            problems.append(f"Chunk {i + 1}: text does not match offsets")
+def extract_questions(data: Any) -> list[str]:
+    """Extract questions from a dataset containing lists or dictionaries."""
+    questions = []
 
-        # Check maximum size
-        if len(chunk.text) > max_chunk_size:
-            problems.append(f"Chunk {i + 1}: exceeds maximum size")
+    if isinstance(data, list):
+        items = data
 
-        # Check coverage
-        if i == 0:
-            if chunk.first_character_index != 0:
-                problems.append(f"Chunk {i + 1}: must start at index 0")
-        else:
-            previous_chunk = chunks[i - 1]
+    elif isinstance(data, dict):
+        # Look for common dataset container keys
+        items = None
 
-            if chunk.first_character_index != previous_chunk.last_character_index + 1:
-                problems.append(
-                    f"Chunk {i + 1}: gap or overlap with previous chunk"
-                )
+        for key in ("questions", "data", "examples", "items", "samples"):
+            if isinstance(data.get(key), list):
+                items = data[key]
+                break
 
-    # 3. Check last chunk
-    if chunks and chunks[-1].last_character_index != len(original_text) - 1:
-        problems.append("Last chunk does not end at the last character")
+        if items is None:
+            items = [data]
 
-    return problems
+    else:
+        return questions
+
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            questions.append(item.strip())
+
+        elif isinstance(item, dict):
+            for key in ("query", "question", "prompt", "input"):
+                value = item.get(key)
+
+                if isinstance(value, str) and value.strip():
+                    questions.append(value.strip())
+                    break
+
+    return questions
+
+
+def print_results(
+    bm25: BM25,
+    chunks: list[Chunk],
+    query: str,
+    k: int = 5
+) -> None:
+    """Print the top-k BM25 results."""
+    print("\n" + "=" * 80)
+    print(f"QUERY: {query}")
+    print("=" * 80)
+
+    results = bm25.search(query, k)
+
+    if not results:
+        print("No results found.")
+        return
+
+    for rank, (doc_id, score) in enumerate(results, start=1):
+        chunk = chunks[doc_id]
+
+        print(f"\nResult #{rank}")
+        print(f"Score: {score:.4f}")
+        print(f"File: {chunk.file_path}")
+        print(
+            f"Offsets: {chunk.first_character_index}"
+            f" - {chunk.last_character_index}"
+        )
+        print(f"Text: {chunk.text[:200]}")
+
+        if "openai_compatible_server.md" in chunk.file_path:
+            print(">>> MATCH: openai_compatible_server.md")
+
+        if "api_server.py" in chunk.file_path:
+            print(">>> MATCH: api_server.py")
 
 
 def main() -> None:
-    corpus_folder = "data/raw/vllm-0.10.1"
-    max_chunk_size = 2000
+    # 1. Load chunks
+    print("Loading chunks...")
 
-    chunkers = {
-        ".py": PythonChunker(max_chunk_size),
-        ".md": MarkdownChunker(max_chunk_size),
-        ".txt": MarkdownChunker(max_chunk_size),
-    }
+    if not CHUNKS_PATH.is_file():
+        print(f"Chunks file not found: {CHUNKS_PATH}")
+        return
 
-    files = find_files(corpus_folder, extension={".py", ".md", ".txt"})
-    print(f"Found files: {len(files)}")
+    try:
+        chunks = load_chunks(CHUNKS_PATH)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"Could not load chunks: {error}")
+        return
 
-    skipped_count = 0
-    skipped_paths = []
-    total_characters = 0
-    files_read = 0
-    all_problems = []
+    print(f"Loaded {len(chunks)} chunks.")
 
-    for path in tqdm(files):
-        text = read_files(path)
+    # 2. Build BM25 and measure construction time
+    print("\nBuilding BM25 index...")
 
-        if text is None:
-            skipped_count += 1
-            skipped_paths.append(path)
+    start = time.perf_counter()
+    bm25 = BM25(chunks)
+    elapsed = time.perf_counter() - start
+
+    print(f"BM25 build time: {elapsed:.4f} seconds")
+
+    # 3. Prepare the questions
+    queries = [
+        "How to configure the OpenAI server?"
+    ]
+
+    # Load two additional questions from each dataset
+    for dataset_path in DATASET_PATHS:
+        print(f"\nLoading dataset: {dataset_path.name}")
+
+        if not dataset_path.is_file():
+            print(f"Dataset not found: {dataset_path}")
             continue
 
-        files_read += 1
-        total_characters += len(text)
+        try:
+            with open(dataset_path, encoding="utf-8") as file:
+                dataset = json.load(file)
 
-        chunker = chunkers.get(path.suffix)
+            dataset_questions = extract_questions(dataset)
 
-        if chunker is None:
-            continue
+            print(f"Found {len(dataset_questions)} questions.")
 
-        chunks = chunker.chunk(text, str(path))
+            queries.extend(dataset_questions[:2])
 
-        problems = check_file(text, max_chunk_size, chunks)
+        except json.JSONDecodeError as error:
+            print(f"Invalid JSON in {dataset_path}: {error}")
 
-        for problem in problems:
-            all_problems.append(f"{path}: {problem}")
-    indexer = Indexer("data/raw/vllm-0.10.1", 2000)
+        except OSError as error:
+            print(f"Could not read {dataset_path}: {error}")
 
-    chunks = indexer.build()
-
-    save_chunks(chunks)
-
-    loaded_chunks = load_chunks()
-
-    assert len(chunks) == len(loaded_chunks)
-
-    if chunks:
-        assert chunks[0] == loaded_chunks[0]
-
-    print("Save/load round trip successful!")
-
-    print(f"Files read: {files_read}")
-    print(f"Files skipped: {skipped_count}")
-    print(f"Total characters: {total_characters}")
-
-    print(f"Validation problems: {len(all_problems)}")
-
-    for problem in all_problems:
-        print(problem)
+    # 4. Run the BM25 searches
+    for query in queries:
+        print_results(bm25, chunks, query, k=5)
 
 
 if __name__ == "__main__":
