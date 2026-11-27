@@ -6,7 +6,7 @@ import torch
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from .models import (
+from src.models import (
     MinimalAnswer,
     MinimalSource,
     StudentSearchResults,
