@@ -1,13 +1,13 @@
-.PHONY: install run debug clean lint lint-strict
-
 install:
 	uv sync
 
+.PHONY: run debug
+
 run:
-	uv run python -m src
+	PAGER=cat uv run python -m src
 
 debug:
-	uv run python -m pdb -m src
+	PAGER=cat uv run python -m src --help
 
 clean:
 	find . -type d -name "__pycache__" -not -path "./.venv/*" -exec rm -rf {} +

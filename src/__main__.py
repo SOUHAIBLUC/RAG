@@ -1,44 +1,70 @@
 
-import argparse
 import json
 import sys
 from pathlib import Path
 
-from src.indexer import Indexer
+import fire
+
+from src.indexer import Indexer, save_chunks
 from src.retriever import Retriever
 
 
-def index_command(args: argparse.Namespace) -> None:
-    """Index files and save the resulting chunks."""
-    input_path = Path(args.input)
-    output_path = Path(args.output)
+def index_command(
+    corpus_folder: str = "data/raw",
+    output_folder: str = "data/processed",
+    max_chunk_size: int = 2000,
+) -> None:
+    """Index the corpus and save the resulting chunks."""
 
-    if not input_path.exists():
-        print(f"Error: input path does not exist: {input_path}", file=sys.stderr)
+    corpus_path = Path(corpus_folder)
+
+    if not corpus_path.is_dir():
+        print(
+            f"Error: corpus folder does not exist: {corpus_path}",
+            file=sys.stderr,
+        )
+        return
+
+    if max_chunk_size <= 0:
+        print(
+            "Error: max_chunk_size must be greater than 0.",
+            file=sys.stderr,
+        )
         return
 
     try:
-        indexer = Indexer()
-        indexer.index(input_path, output_path)
-        print(f"Index saved to: {output_path}")
+        indexer = Indexer(
+            corpus_folder=corpus_folder,
+            max_chunk_size=max_chunk_size,
+        )
+
+        chunks = indexer.build()
+
+        save_chunks(chunks, output_folder)
+
+        print(f"Index saved to: {output_folder}/chunks.json")
 
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"Indexing error: {error}", file=sys.stderr)
 
 
-def search_command(args: argparse.Namespace) -> None:
+def search_command(chunks: str, query: str, k: int = 5) -> None:
     """Search indexed chunks using BM25."""
-    query = args.query.strip()
+    query = query.strip()
+
+    if k < 0:
+        print("Error: k must be greater than or equal to 0.", file=sys.stderr)
+        return
 
     if not query:
         print("Empty query. Please provide search terms.")
         return
 
-    if args.k == 0:
+    if k == 0:
         print("No results requested because k = 0.")
         return
 
-    chunks_path = Path(args.chunks)
+    chunks_path = Path(chunks)
 
     if not chunks_path.is_file():
         print(f"Error: chunks file not found: {chunks_path}", file=sys.stderr)
@@ -46,7 +72,7 @@ def search_command(args: argparse.Namespace) -> None:
 
     try:
         retriever = Retriever(chunks_path)
-        results = retriever.search(query, args.k)
+        results = retriever.search(query, k)
 
         if not results:
             print("No matching results found.")
@@ -66,10 +92,18 @@ def search_command(args: argparse.Namespace) -> None:
         print(f"Search error: {error}", file=sys.stderr)
 
 
-def search_dataset_command(args: argparse.Namespace) -> None:
+def search_dataset_command(
+    dataset: str,
+    chunks: str,
+    k: int = 5,
+) -> None:
     """Search using queries from a dataset."""
-    dataset_path = Path(args.dataset)
-    chunks_path = Path(args.chunks)
+    dataset_path = Path(dataset)
+    chunks_path = Path(chunks)
+
+    if k < 0:
+        print("Error: k must be greater than or equal to 0.", file=sys.stderr)
+        return
 
     if not dataset_path.is_file():
         print(f"Error: dataset file not found: {dataset_path}", file=sys.stderr)
@@ -79,20 +113,20 @@ def search_dataset_command(args: argparse.Namespace) -> None:
         print(f"Error: chunks file not found: {chunks_path}", file=sys.stderr)
         return
 
-    if args.k == 0:
+    if k == 0:
         print("No results requested because k = 0.")
         return
 
     try:
         with open(dataset_path, encoding="utf-8") as file:
-            dataset = json.load(file)
+            dataset_data = json.load(file)
 
-        if not isinstance(dataset, list):
+        if not isinstance(dataset_data, list):
             raise ValueError("Dataset must contain a JSON list.")
 
         retriever = Retriever(chunks_path)
 
-        for index, item in enumerate(dataset, start=1):
+        for index, item in enumerate(dataset_data, start=1):
             if not isinstance(item, dict):
                 print(f"Skipping dataset item {index}: expected an object.")
                 continue
@@ -103,7 +137,7 @@ def search_dataset_command(args: argparse.Namespace) -> None:
                 print(f"Skipping dataset item {index}: empty or invalid query.")
                 continue
 
-            results = retriever.search(query, args.k)
+            results = retriever.search(query, k)
 
             print(f"\nQuery {index}: {query}")
 
@@ -125,84 +159,11 @@ def search_dataset_command(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="RAG indexing and retrieval CLI."
-    )
-
-    subparsers = parser.add_subparsers(
-        dest="command",
-        required=True
-    )
-
-    # INDEX
-    index_parser = subparsers.add_parser(
-        "index",
-        help="Index files and save chunks."
-    )
-    index_parser.add_argument(
-        "--input",
-        required=True,
-        help="Input file or directory."
-    )
-    index_parser.add_argument(
-        "--output",
-        required=True,
-        help="Output JSON file for chunks."
-    )
-    index_parser.set_defaults(func=index_command)
-
-    # SEARCH
-    search_parser = subparsers.add_parser(
-        "search",
-        help="Search indexed chunks."
-    )
-    search_parser.add_argument(
-        "--chunks",
-        required=True,
-        help="Path to the indexed chunks JSON file."
-    )
-    search_parser.add_argument(
-        "--query",
-        required=True,
-        help="Search query."
-    )
-    search_parser.add_argument(
-        "-k",
-        type=int,
-        default=5,
-        help="Number of results to return."
-    )
-    search_parser.set_defaults(func=search_command)
-
-    # SEARCH DATASET
-    dataset_parser = subparsers.add_parser(
-        "search_dataset",
-        help="Search queries from a JSON dataset."
-    )
-    dataset_parser.add_argument(
-        "--dataset",
-        required=True,
-        help="Path to the dataset JSON file."
-    )
-    dataset_parser.add_argument(
-        "--chunks",
-        required=True,
-        help="Path to the indexed chunks JSON file."
-    )
-    dataset_parser.add_argument(
-        "-k",
-        type=int,
-        default=5,
-        help="Number of results per query."
-    )
-    dataset_parser.set_defaults(func=search_dataset_command)
-
-    args = parser.parse_args()
-
-    if hasattr(args, "k") and args.k < 0:
-        parser.error("-k must be greater than or equal to 0")
-
-    args.func(args)
+    fire.Fire({
+        "index": index_command,
+        "search": search_command,
+        "search_dataset": search_dataset_command,
+    })
 
 
 if __name__ == "__main__":
