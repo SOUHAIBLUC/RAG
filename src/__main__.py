@@ -96,72 +96,57 @@ def search_command(
 def search_dataset_command(
     dataset_path: str,
     k: int = 5,
-    save_directory: str = "data/processed",
+    save_directory: str = "data/output/search_results",
     chunks_path: str = DEFAULT_CHUNKS,
 ) -> None:
-    """Search questions from a dataset and save retrieval results."""
+    """Run retrieval for every question in a dataset and save the results."""
 
-    dataset_file = Path(dataset_path)
-    chunks_file = Path(chunks_path)
-    output_directory = Path(save_directory)
+    if not isinstance(dataset_path, str):
+        raise ValueError("You must provide a valid --dataset_path.")
 
     if k < 0:
-        print("Error: k must be greater than or equal to 0.", file=sys.stderr)
-        return
+        raise ValueError("k cannot be negative.")
+
+    dataset_file = Path(dataset_path)
 
     if not dataset_file.is_file():
-        print(f"Error: dataset file not found: {dataset_file}",
-              file=sys.stderr)
-        return
+        raise FileNotFoundError(f"Dataset not found: {dataset_file}")
 
-    if not chunks_file.is_file():
-        print(f"Error: chunks file not found: {chunks_file}", file=sys.stderr)
-        return
+    data = json.loads(dataset_file.read_text(encoding="utf-8"))
+    dataset = RagDataset.model_validate(data)
 
-    try:
-        with dataset_file.open(encoding="utf-8") as file:
-            dataset_data = json.load(file)
+    retriever = Retriever(chunks_path)
+    search_results = []
 
-        dataset = RagDataset.model_validate(dataset_data)
+    for question in dataset.rag_questions:
+        sources = retriever.search(question.question, k)
 
-        retriever = Retriever(chunks_file)
-        search_results = []
-
-        for question in dataset.rag_questions:
-            if k == 0:
-                sources = []
-            else:
-                sources = retriever.search(question.question, k)
-
-            search_results.append(
-                MinimalSearchResults(
-                    question_id=question.question_id,
-                    question=question.question,
-                    retrieved_sources=sources,
-                )
-            )
-
-        output_data = StudentSearchResults(
-            search_results=search_results,
-            k=k,
+        result = MinimalSearchResults(
+            question_id=question.question_id,
+            question=question.question,
+            retrieved_sources=sources,
         )
+        search_results.append(result)
 
-        output_directory.mkdir(parents=True, exist_ok=True)
-        output_path = output_directory / dataset_file.name
+    student_results = StudentSearchResults(
+        search_results=search_results,
+        k=k,
+    )
 
-        output_path.write_text(
-            output_data.model_dump_json(indent=4),
-            encoding="utf-8",
-        )
+    # Use the dataset's parent folder as its scope.
+    scope = dataset_file.parent.name
 
-        print(f"Search results saved to: {output_path}")
+    output_directory = Path(save_directory) / scope
+    output_directory.mkdir(parents=True, exist_ok=True)
 
-    except json.JSONDecodeError as error:
-        print(f"Invalid dataset JSON: {error}", file=sys.stderr)
-    except ValidationError as error:
-        print(f"Invalid dataset structure: {error}", file=sys.stderr)
-    except (OSError, ValueError) as error:
-        print(f"Dataset search error: {error}", file=sys.stderr)
+    output_file = output_directory / dataset_file.name
+
+    output_file.write_text(
+        student_results.model_dump_json(indent=4),
+        encoding="utf-8",
+    )
+
+    print(f"Search results saved to: {output_file}")
 
 
 def answer_command(
