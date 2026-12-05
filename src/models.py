@@ -15,7 +15,7 @@ class Chunk(MinimalSource):
     text: str
 
     @model_validator(mode='after')
-    def validator_index(self):
+    def validator_index(self) -> "Chunk":
         if self.first_character_index < 0 or self.last_character_index < 0:
             raise ValueError("Character indices cannot be negative")
         if self.last_character_index < self.first_character_index:
@@ -51,9 +51,9 @@ class MinimalAnswer(MinimalSearchResults):
 
 class StudentSearchResults(BaseModel):
     search_results: List[MinimalSearchResults]
-    k: int
+    k: int = Field(ge=0)
 
 
 class StudentSearchResultsAndAnswer(BaseModel):
     search_results: List[MinimalAnswer]
-    k: int
+    k: int = Field(ge=0)

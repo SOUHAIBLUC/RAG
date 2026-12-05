@@ -6,7 +6,7 @@ def find_files(paths: str, extension: list[str]) -> list[Path]:
 
     if not path.is_dir():
         raise FileNotFoundError("Corpus folder not found")
-    result = []
+    result: list[Path] = []
     for surfi in extension:
         if not surfi.startswith("."):
             surfi = "." + surfi

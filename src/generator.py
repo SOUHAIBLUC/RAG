@@ -1,12 +1,15 @@
 
 import json
 from pathlib import Path
+from typing import Protocol, cast
 
 import torch
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers.tokenization_utils_base import BatchEncoding
 
 from src.models import (
+    Chunk,
     MinimalAnswer,
     MinimalSource,
     StudentSearchResults,
@@ -19,6 +22,18 @@ MODEL_NAME = "Qwen/Qwen3-0.6B"
 MAX_INPUT_TOKENS = 4096
 
 
+class CausalLanguageModel(Protocol):
+    def to(self, device: str) -> "CausalLanguageModel": ...
+
+    def eval(self) -> "CausalLanguageModel": ...
+
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        **kwargs: object,
+    ) -> torch.Tensor: ...
+
+
 class Generator:
     def __init__(
         self,
@@ -29,9 +44,12 @@ class Generator:
         self.retriever = Retriever(chunks_path)
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            dtype=torch.float32,
+        self.model = cast(
+            CausalLanguageModel,
+            AutoModelForCausalLM.from_pretrained(
+                model_name,
+                dtype=torch.float32,
+            ),
         )
 
         self.model.to("cpu")
@@ -52,7 +70,7 @@ class Generator:
     def get_chunks(
         self,
         sources: list[MinimalSource],
-    ) -> list:
+    ) -> list[Chunk]:
         chunks = []
 
         for source in sources:
@@ -72,7 +90,7 @@ class Generator:
     def build_prompt(
         self,
         question: str,
-        chunks: list,
+        chunks: list[Chunk],
     ) -> torch.Tensor:
         system_message = (
             "You are a technical documentation assistant. "
@@ -81,7 +99,7 @@ class Generator:
             "If the answer is not in the context, say so."
         )
 
-        context_parts = []
+        context_parts: list[str] = []
 
         for chunk in chunks:
             part = (
@@ -104,13 +122,22 @@ class Generator:
                 },
             ]
 
-            candidate_ids = self.tokenizer.apply_chat_template(
-                messages,
-                tokenize=True,
-                add_generation_prompt=True,
-                enable_thinking=False,
-                return_tensors="pt",
+            candidate_encoding = cast(
+                BatchEncoding,
+                self.tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                    return_tensors="pt",
+                ),
             )
+            candidate_ids = candidate_encoding["input_ids"]
+
+            if not isinstance(candidate_ids, torch.Tensor):
+                raise TypeError(
+                    "Chat template did not return tensor input IDs."
+                )
 
             if candidate_ids.shape[1] > MAX_INPUT_TOKENS:
                 break
@@ -130,18 +157,25 @@ class Generator:
             },
         ]
 
-        return self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-            enable_thinking=False,
-            return_tensors="pt",
+        encoding = cast(
+            BatchEncoding,
+            self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=True,
+                add_generation_prompt=True,
+                enable_thinking=False,
+                return_tensors="pt",
+            ),
         )
+        input_ids = encoding["input_ids"]
+        if not isinstance(input_ids, torch.Tensor):
+            raise TypeError("Chat template did not return tensor input IDs.")
+        return input_ids
 
     def generate(
         self,
         question: str,
-        chunks: list,
+        chunks: list[Chunk],
     ) -> str:
         input_ids = self.build_prompt(question, chunks)
 
@@ -155,10 +189,13 @@ class Generator:
 
         answer_tokens = outputs[0][input_ids.shape[1]:]
 
-        return self.tokenizer.decode(
+        answer = self.tokenizer.decode(
             answer_tokens,
             skip_special_tokens=True,
-        ).strip()
+        )
+        if not isinstance(answer, str):
+            raise TypeError("Tokenizer returned a non-string answer.")
+        return answer.strip()
 
     def answer(
         self,
@@ -196,17 +233,12 @@ def answer_dataset(
         student_results.search_results,
         desc="Generating answers",
     ):
-        try:
-            chunks = generator.get_chunks(result.retrieved_sources)
+        chunks = generator.get_chunks(result.retrieved_sources)
 
-            if chunks:
-                answer = generator.generate(result.question, chunks)
-            else:
-                answer = "No retrieved source content was found."
-
-        except Exception as error:
-            print(f"\nQuestion {result.question_id} failed: {error}")
-            answer = "An error occurred while generating this answer."
+        if chunks:
+            answer = generator.generate(result.question, chunks)
+        else:
+            answer = "No retrieved source content was found."
 
         answers.append(
             MinimalAnswer(

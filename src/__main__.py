@@ -95,58 +95,71 @@ def search_command(
 
 def search_dataset_command(
     dataset_path: str,
-    k: int = 5,
+    k: int = 10,
     save_directory: str = "data/output/search_results",
     chunks_path: str = DEFAULT_CHUNKS,
 ) -> None:
     """Run retrieval for every question in a dataset and save the results."""
 
-    if not isinstance(dataset_path, str):
-        raise ValueError("You must provide a valid --dataset_path.")
+    if not isinstance(dataset_path, str) or not dataset_path.strip():
+        print("Error: you must provide a valid dataset path.", file=sys.stderr)
+        return
 
-    if k < 0:
-        raise ValueError("k cannot be negative.")
+    if not isinstance(k, int) or isinstance(k, bool) or k < 0:
+        print("Error: k must be a non-negative integer.", file=sys.stderr)
+        return
 
     dataset_file = Path(dataset_path)
 
     if not dataset_file.is_file():
-        raise FileNotFoundError(f"Dataset not found: {dataset_file}")
+        print(f"Error: dataset file not found: {dataset_file}",
+              file=sys.stderr)
+        return
 
-    data = json.loads(dataset_file.read_text(encoding="utf-8"))
-    dataset = RagDataset.model_validate(data)
+    try:
+        data = json.loads(dataset_file.read_text(encoding="utf-8"))
+        dataset = RagDataset.model_validate(data)
 
-    retriever = Retriever(chunks_path)
-    search_results = []
+        retriever = Retriever(chunks_path) if k else None
+        search_results = []
 
-    for question in dataset.rag_questions:
-        sources = retriever.search(question.question, k)
+        for question in dataset.rag_questions:
+            if retriever is not None:
+                sources = retriever.search(question.question, k)
+            else:
+                sources = []
 
-        result = MinimalSearchResults(
-            question_id=question.question_id,
-            question=question.question,
-            retrieved_sources=sources,
+            result = MinimalSearchResults(
+                question_id=question.question_id,
+                question=question.question,
+                retrieved_sources=sources,
+            )
+            search_results.append(result)
+
+        student_results = StudentSearchResults(
+            search_results=search_results,
+            k=k,
         )
-        search_results.append(result)
 
-    student_results = StudentSearchResults(
-        search_results=search_results,
-        k=k,
-    )
+        # Use the dataset's parent folder as its scope.
+        scope = dataset_file.parent.name
 
-    # Use the dataset's parent folder as its scope.
-    scope = dataset_file.parent.name
+        output_directory = Path(save_directory) / scope
+        output_directory.mkdir(parents=True, exist_ok=True)
 
-    output_directory = Path(save_directory) / scope
-    output_directory.mkdir(parents=True, exist_ok=True)
+        output_file = output_directory / dataset_file.name
 
-    output_file = output_directory / dataset_file.name
-
-    output_file.write_text(
-        student_results.model_dump_json(indent=4),
-        encoding="utf-8",
-    )
-
-    print(f"Search results saved to: {output_file}")
+        output_file.write_text(
+            student_results.model_dump_json(indent=4),
+            encoding="utf-8",
+        )
+        print(f"Search results saved to: {output_file}")
+    except json.JSONDecodeError as error:
+        print(f"Invalid dataset JSON: {error}", file=sys.stderr)
+    except ValidationError as error:
+        print(f"Invalid dataset structure: {error}", file=sys.stderr)
+    except (OSError, ValueError) as error:
+        print(f"Dataset search error: {error}", file=sys.stderr)
 
 
 def answer_command(
@@ -177,7 +190,7 @@ def answer_command(
         answer = generator.answer(query, k)
         print(answer)
 
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"Answer error: {error}", file=sys.stderr)
 
 
@@ -200,21 +213,20 @@ def answer_dataset_command(
         return
 
     try:
-        generator = Generator(chunks_path)
-
-        generate_dataset_answers(
-            generator,
-            input_path,
-            save_directory,
-        )
-
-        print(f"Answers saved to: {save_directory}")
-
+        results_data = json.loads(input_path.read_text(encoding="utf-8"))
+        StudentSearchResults.model_validate(results_data)
     except json.JSONDecodeError as error:
         print(f"Invalid search results JSON: {error}", file=sys.stderr)
+        return
     except ValidationError as error:
         print(f"Invalid search results structure: {error}", file=sys.stderr)
-    except (OSError, ValueError) as error:
+        return
+
+    try:
+        generator = Generator(chunks_path)
+        generate_dataset_answers(generator, input_path, save_directory)
+        print(f"Answers saved to: {save_directory}")
+    except (OSError, ValueError, RuntimeError) as error:
         print(f"Dataset answer error: {error}", file=sys.stderr)
 
 
@@ -244,42 +256,47 @@ def evaluate_command(
         student_results = StudentSearchResults.model_validate(results_data)
         dataset = RagDataset.model_validate(dataset_data)
 
-        questions_by_id = {
-            question.question_id: question
-            for question in dataset.rag_questions
+        results_by_id = {
+            result.question_id: result
+            for result in student_results.search_results
         }
 
         total_recall = 0.0
         evaluated_questions = 0
 
-        for result in student_results.search_results:
-            question = questions_by_id.get(result.question_id)
-
-            if question is None or not hasattr(question, "sources"):
+        for question in dataset.rag_questions:
+            if not hasattr(question, "sources"):
                 continue
 
-            relevant = {
-                (
-                    source.file_path,
-                    source.first_character_index,
-                    source.last_character_index,
-                )
-                for source in question.sources
-            }
+            relevant = question.sources
 
             if not relevant:
                 continue
 
-            retrieved = {
-                (
-                    source.file_path,
-                    source.first_character_index,
-                    source.last_character_index,
-                )
-                for source in result.retrieved_sources
-            }
+            result = results_by_id.get(question.question_id)
+            retrieved = (
+                result.retrieved_sources[:student_results.k]
+                if result
+                else []
+            )
 
-            recall = len(relevant & retrieved) / len(relevant)
+            matched_sources = sum(
+                any(
+                    source.file_path == retrieved_source.file_path
+                    and max(
+                        source.first_character_index,
+                        retrieved_source.first_character_index,
+                    )
+                    <= min(
+                        source.last_character_index,
+                        retrieved_source.last_character_index,
+                    )
+                    for retrieved_source in retrieved
+                )
+                for source in relevant
+            )
+
+            recall = matched_sources / len(relevant)
             total_recall += recall
             evaluated_questions += 1
 

@@ -34,10 +34,13 @@ class BM25:
 
         # Build document statistics
         for doc_id, chunk in enumerate(chunks):
-            if isinstance(chunk, Chunk):
+            text: str
+            if isinstance(chunk, str):
+                text = chunk
+            elif isinstance(chunk, Chunk):
                 text = chunk.text
             else:
-                text = chunk
+                raise TypeError("BM25 documents must be chunks or strings.")
 
             tokens = tokenize(text)
 

@@ -16,7 +16,7 @@ class Indexer:
         self.corpus_folder = corpus_folder
         self.max_chunk_size = max_chunk_size
 
-        self.chunkers = {
+        self.chunkers: dict[str, PythonChunker | MarkdownChunker] = {
             ".py": PythonChunker(max_chunk_size),
             ".md": MarkdownChunker(max_chunk_size),
             ".txt": MarkdownChunker(max_chunk_size),
@@ -27,7 +27,7 @@ class Indexer:
 
         files = find_files(
             self.corpus_folder,
-            extension={".py", ".md", ".txt"}
+            extension=[".py", ".md", ".txt"]
         )
 
         all_chunks = []
